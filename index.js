@@ -184,7 +184,7 @@ client.on("interactionCreate", async interaction=>{
   if(interaction.customId==="reset_no") return interaction.update({content:"A nullázás megszakítva.",components:[]});
   const [,sub,target]=interaction.customId.split(":"), now=Date.now(), guildId=interaction.guildId;
   if(sub==="teljes"){
-   db.prepare("DELETE FROM sessions WHERE guild_id=?").run(guildId);
+   db.prepare("DELETE FROM sessions WHERE guild_id=? AND ended_at IS NOT NULL").run(guildId);
    db.prepare("DELETE FROM resets WHERE guild_id=?").run(guildId);
    db.prepare("INSERT INTO resets(guild_id,reset_at,scope) VALUES(?,?,?)").run(guildId,now,"teljes");
   } else if(sub==="heti"){
