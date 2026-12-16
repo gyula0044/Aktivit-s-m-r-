@@ -1,0 +1,199 @@
+require("dotenv").config();
+const {
+  Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder,
+  ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder,
+  PermissionFlagsBits
+} = require("discord.js");
+const Database = require("better-sqlite3");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const required = ["DISCORD_TOKEN", "CLIENT_ID", "GUILD_ID"];
+for (const key of required) if (!process.env[key]) throw new Error("Missing environment variable: " + key);
+
+const dbPath = process.env.DATABASE_PATH || "/data/activity.sqlite";
+fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+const db = new Database(dbPath);
+db.pragma("journal_mode = WAL");
+db.exec(\`
+CREATE TABLE IF NOT EXISTS sessions (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL, user_id TEXT NOT NULL,
+ started_at INTEGER NOT NULL, ended_at INTEGER, closed_by TEXT
+);
+CREATE TABLE IF NOT EXISTS resets (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT NOT NULL,
+ user_id TEXT, reset_at INTEGER NOT NULL, scope TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings (
+ guild_id TEXT PRIMARY KEY, channel_id TEXT, message_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(guild_id,user_id,started_at);
+\`);
+
+const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+const fmt = ms => {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const d = Math.floor(total / 86400), h = Math.floor((total % 86400) / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  return d ? \`\${d} nap \${String(h).padStart(2,"0")} óra \${String(m).padStart(2,"0")} perc\`
+    : \`\${String(h).padStart(2,"0")} óra \${String(m).padStart(2,"0")} perc\`;
+};
+const weekStart = (now = new Date()) => {
+  const d = new Date(now); d.setHours(0,0,0,0);
+  const day = (d.getDay()+6)%7; d.setDate(d.getDate()-day); return d.getTime();
+};
+const monthStart = (now = new Date()) => new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+const admin = interaction => {
+  const role = process.env.ADMIN_ROLE_ID;
+  return interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) ||
+    (role && interaction.member?.roles?.cache?.has(role));
+};
+const latestReset = (guildId, userId, since) => {
+  const row = db.prepare(\`SELECT MAX(reset_at) AS t FROM resets
+    WHERE guild_id=? AND reset_at>=? AND (user_id IS NULL OR user_id=?)\`).get(guildId, since, userId);
+  return row?.t || since;
+};
+const sumFor = (guildId, userId, since, now = Date.now()) => {
+  const reset = latestReset(guildId, userId, since);
+  const done = db.prepare(\`SELECT COALESCE(SUM(ended_at - MAX(started_at, ?)),0) AS total
+    FROM sessions WHERE guild_id=? AND user_id=? AND ended_at IS NOT NULL AND ended_at>?\`)
+    .get(reset, guildId, userId, reset).total;
+  const active = db.prepare("SELECT started_at FROM sessions WHERE guild_id=? AND user_id=? AND ended_at IS NULL")
+    .get(guildId, userId);
+  return done + (active ? Math.max(0, now - Math.max(active.started_at, reset)) : 0);
+};
+const activeRows = guildId => db.prepare("SELECT user_id,started_at FROM sessions WHERE guild_id=? AND ended_at IS NULL ORDER BY started_at")
+  .all(guildId);
+const openSession = (guildId, userId) => db.prepare("SELECT * FROM sessions WHERE guild_id=? AND user_id=? AND ended_at IS NULL")
+  .get(guildId, userId);
+const panelEmbed = guildId => {
+  const rows = activeRows(guildId), now = Date.now();
+  const body = rows.length ? rows.map(x => \`🟢 <@ \${x.user_id}> — **\${fmt(now-x.started_at)}**\`.replace("<@ ", "<@")).join("\\n") : "Jelenleg senki nincs bejelentkezve.";
+  return new EmbedBuilder().setColor(0xD4AF37).setTitle("ROB RUN – Aktivitásmérő")
+    .setDescription("A **Játékidő indítása** gombbal kezdd el a mérést, a **Játékidő lezárása** gombbal fejezd be.\\n\\n**Jelenleg aktív játékosok:**\\n"+body)
+    .setFooter({text:"A mérés Discordos bejelentkezésen alapul, nem ellenőrzi automatikusan a játékbeli jelenlétet."})
+    .setTimestamp();
+};
+const panelRow = () => new ActionRowBuilder().addComponents(
+  new ButtonBuilder().setCustomId("activity_checkin").setLabel("Játékidő indítása").setStyle(ButtonStyle.Success).setEmoji("▶️"),
+  new ButtonBuilder().setCustomId("activity_checkout").setLabel("Játékidő lezárása").setStyle(ButtonStyle.Danger).setEmoji("⏹️")
+);
+async function refreshPanel(guildId) {
+  const setting = db.prepare("SELECT * FROM settings WHERE guild_id=?").get(guildId);
+  if (!setting?.channel_id || !setting?.message_id) return;
+  try {
+    const channel = await client.channels.fetch(setting.channel_id);
+    const message = await channel.messages.fetch(setting.message_id);
+    await message.edit({embeds:[panelEmbed(guildId)], components:[panelRow()]});
+  } catch (e) { console.error("Panel refresh failed:", e.message); }
+}
+const commands = [
+ new SlashCommandBuilder().setName("aktivitás").setDescription("Saját összesített játékidőd"),
+ new SlashCommandBuilder().setName("heti").setDescription("Heti aktivitásod"),
+ new SlashCommandBuilder().setName("havi").setDescription("Havi aktivitásod"),
+ new SlashCommandBuilder().setName("topaktivitás").setDescription("Heti aktivitási ranglista"),
+ new SlashCommandBuilder().setName("aktivitás-játékos").setDescription("Egy játékos aktivitása")
+   .addUserOption(o=>o.setName("játékos").setDescription("A játékos").setRequired(true)),
+ new SlashCommandBuilder().setName("aktivitás-panel").setDescription("Aktivitásmérő panel közzététele"),
+ new SlashCommandBuilder().setName("lezár-aktivitás").setDescription("Egy játékos aktív mérésének adminisztrátori lezárása")
+   .addUserOption(o=>o.setName("játékos").setDescription("A játékos").setRequired(true)),
+ new SlashCommandBuilder().setName("reset-aktivitás").setDescription("Aktivitási adatok nullázása (admin)")
+   .addSubcommand(s=>s.setName("heti").setDescription("Mindenki heti idejének nullázása"))
+   .addSubcommand(s=>s.setName("játékos").setDescription("Egy játékos idejének nullázása")
+     .addUserOption(o=>o.setName("tag").setDescription("Játékos").setRequired(true)))
+   .addSubcommand(s=>s.setName("teljes").setDescription("Minden aktivitási adat nullázása"))
+];
+async function register() {
+ const rest = new REST({version:"10"}).setToken(process.env.DISCORD_TOKEN);
+ await rest.put(Routes.applicationGuildCommands(process.env.CLIENT_ID, process.env.GUILD_ID),
+  {body:commands.map(c=>c.toJSON())});
+}
+client.once("ready", async () => {
+ console.log(\`Activity tracker online: \${client.user.tag}\`);
+ try { await register(); console.log("Slash commands registered."); }
+ catch(e) { console.error("Command registration failed:",e); }
+ setInterval(async()=>{ for(const g of client.guilds.cache.values()) await refreshPanel(g.id); }, 60_000);
+ for(const g of client.guilds.cache.values()) await refreshPanel(g.id);
+});
+client.on("interactionCreate", async interaction => {
+ try {
+  if (interaction.isButton()) {
+   const guildId=interaction.guildId, userId=interaction.user.id, now=Date.now();
+   if(interaction.customId==="activity_checkin"){
+    if(openSession(guildId,userId)) return interaction.reply({content:"Már aktív a mérésed. Előbb zárd le a jelenlegi menetet!",ephemeral:true});
+    db.prepare("INSERT INTO sessions(guild_id,user_id,started_at) VALUES(?,?,?)").run(guildId,userId,now);
+    await interaction.reply({content:"✅ Elindítottam a játékidőd mérését!",ephemeral:true});
+   } else if(interaction.customId==="activity_checkout"){
+    const active=openSession(guildId,userId);
+    if(!active) return interaction.reply({content:"Nincs aktív mérésed.",ephemeral:true});
+    db.prepare("UPDATE sessions SET ended_at=? WHERE id=?").run(now,active.id);
+    await interaction.reply({content:\`⏹️ Lezártam a mérésed. Időtartam: **\${fmt(now-active.started_at)}**\`,ephemeral:true});
+   }
+   await refreshPanel(guildId); return;
+  }
+  if(!interaction.isChatInputCommand()) return;
+  const guildId=interaction.guildId, userId=interaction.user.id, now=Date.now();
+  const name=interaction.commandName;
+  if(name==="aktivitás"||name==="heti"||name==="havi"){
+   const since=name==="heti"?weekStart():name==="havi"?monthStart():0;
+   return interaction.reply({content:\`📊 \${name==="aktivitás"?"Összesített":name==="heti"?"Heti":"Havi"} aktivitásod: **\${fmt(sumFor(guildId,userId,since,now))}**\`,ephemeral:true});
+  }
+  if(name==="topaktivitás"){
+   const members=await interaction.guild.members.fetch();
+   const ranked=members.filter(m=>!m.user.bot).map(m=>({id:m.id,time:sumFor(guildId,m.id,weekStart(),now)}))
+    .filter(x=>x.time>0).sort((a,b)=>b.time-a.time).slice(0,10);
+   const desc=ranked.length?ranked.map((x,i)=>\`**\${i+1}.** <@\${x.id}> — \${fmt(x.time)}\`).join("\\n"):"Ezen a héten még nincs rögzített aktivitás.";
+   return interaction.reply({embeds:[new EmbedBuilder().setColor(0xD4AF37).setTitle("🏆 Heti aktivitási ranglista").setDescription(desc)],ephemeral:true});
+  }
+  if(name==="aktivitás-játékos"){
+   const target=interaction.options.getUser("játékos");
+   return interaction.reply({content:\`📊 <@\${target.id}> heti aktivitása: **\${fmt(sumFor(guildId,target.id,weekStart(),now))}**\\nHavi aktivitása: **\${fmt(sumFor(guildId,target.id,monthStart(),now))}**\\nÖsszesen: **\${fmt(sumFor(guildId,target.id,0,now))}**\`,ephemeral:true});
+  }
+  if(name==="aktivitás-panel"){
+   if(!admin(interaction)) return interaction.reply({content:"Ehhez nincs jogosultságod.",ephemeral:true});
+   const msg=await interaction.channel.send({embeds:[panelEmbed(guildId)],components:[panelRow()]});
+   db.prepare("INSERT INTO settings(guild_id,channel_id,message_id) VALUES(?,?,?) ON CONFLICT(guild_id) DO UPDATE SET channel_id=excluded.channel_id,message_id=excluded.message_id")
+    .run(guildId,interaction.channelId,msg.id);
+   return interaction.reply({content:"✅ Az aktivitásmérő panel kikerült.",ephemeral:true});
+  }
+  if(name==="lezár-aktivitás"){
+   if(!admin(interaction)) return interaction.reply({content:"Ehhez nincs jogosultságod.",ephemeral:true});
+   const target=interaction.options.getUser("játékos"), active=openSession(guildId,target.id);
+   if(!active) return interaction.reply({content:"Ennek a játékosnak nincs aktív mérése.",ephemeral:true});
+   db.prepare("UPDATE sessions SET ended_at=?,closed_by=? WHERE id=?").run(now,interaction.user.id,active.id);
+   await refreshPanel(guildId);
+   return interaction.reply({content:\`Adminisztrátorként lezártam <@\${target.id}> mérését. Rögzített idő: **\${fmt(now-active.started_at)}**\`});
+  }
+  if(name==="reset-aktivitás"){
+   if(!admin(interaction)) return interaction.reply({content:"Ehhez nincs jogosultságod.",ephemeral:true});
+   const sub=interaction.options.getSubcommand();
+   const target=sub==="játékos"?interaction.options.getUser("tag"):null;
+   const description=sub==="teljes"?"MINDEN aktivitási adat végleges törlése":sub==="heti"?"Mindenki heti aktivitásának nullázása":"A kiválasztott játékos aktivitásának nullázása";
+   const row=new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId("reset_yes:"+sub+":"+(target?.id||"all")).setLabel("Igen, nullázás").setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId("reset_no").setLabel("Mégse").setStyle(ButtonStyle.Secondary)
+   );
+   return interaction.reply({content:\`⚠️ Biztosan végrehajtod? **\${description}**. Az aktív mérések folytatódnak, nem jelentkeztetem ki a játékosokat.\`,components:[row],ephemeral:true});
+  }
+ } catch(e){ console.error(e); if(interaction.isRepliable()&&!interaction.replied&&!interaction.deferred) await interaction.reply({content:"Hiba történt a művelet közben.",ephemeral:true}).catch(()=>{}); }
+});
+client.on("interactionCreate", async interaction=>{
+ if(!interaction.isButton()||!interaction.customId.startsWith("reset_")) return;
+ try{
+  if(!admin(interaction)) return interaction.reply({content:"Ehhez nincs jogosultságod.",ephemeral:true});
+  if(interaction.customId==="reset_no") return interaction.update({content:"A nullázás megszakítva.",components:[]});
+  const [,sub,target]=interaction.customId.split(":"), now=Date.now(), guildId=interaction.guildId;
+  if(sub==="teljes"){
+   db.prepare("DELETE FROM sessions WHERE guild_id=?").run(guildId);
+   db.prepare("DELETE FROM resets WHERE guild_id=?").run(guildId);
+   db.prepare("INSERT INTO resets(guild_id,reset_at,scope) VALUES(?,?,?)").run(guildId,now,"teljes");
+  } else if(sub==="heti"){
+   db.prepare("INSERT INTO resets(guild_id,reset_at,scope) VALUES(?,?,?)").run(guildId,now,"heti");
+  } else {
+   db.prepare("INSERT INTO resets(guild_id,user_id,reset_at,scope) VALUES(?,?,?,?)").run(guildId,target,now,"játékos");
+  }
+  await interaction.update({content:"✅ A nullázás megtörtént. Az aktív mérések tovább futnak.",components:[]});
+  await refreshPanel(guildId);
+ }catch(e){console.error(e);}
+});
+client.login(process.env.DISCORD_TOKEN);
