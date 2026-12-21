@@ -14,12 +14,12 @@
 ## Railway beállítás
 1. Hozz létre egy külön Discord alkalmazást és botot ehhez a szolgáltatáshoz.
 2. Kapcsold be a **Server Members Intent** opciót a Discord Developer Portalon (a toplista tagjainak lekéréséhez).
-3. Állítsd be a Railway változókat: `DISCORD_TOKEN`, `CLIENT_ID`, `GUILD_ID`, `ADMIN_ROLE_ID`.
-4. Opcionális: `CLAN_ROLE_IDS` – a klántagságot jelölő Discord szerepkör-azonosítók vesszővel elválasztva. Ha üres, a bot a „ klán tag” végződésű rangokat ismeri fel.
-5. Opcionális: `ACTIVITY_CHANNEL_ID` – ide küldi a 2 órás emlékeztetőket, ha a panel még nincs beállítva.
-6. Csatlakoztass egy Railway Volume-ot a `/data` útvonalhoz, és állítsd be: `DATABASE_PATH=/data/activity.sqlite`.
-7. Indítsd el a szolgáltatást Node.js 20 vagy újabb verzióval.
-8. Futtasd az `/aktivitas-panel` parancsot a kívánt csatornában.
+3. Állítsd be a Railway változókat: `DISCORD_TOKEN`, `CLIENT_ID`, `GUILD_ID`, valamint `DATABASE_PATH=/data/activity.sqlite`.
+4. Csatlakoztass egy Railway Volume-ot a `/data` útvonalhoz.
+5. Indítsd el a szolgáltatást Node.js 20 vagy újabb verzióval.
+6. Discordon nyisd meg: **Szerverbeállítások → Integrációk → Aktivitásmérő bot → Parancsok**.
+7. Az `/aktivitas-panel` parancsnál add hozzá azokat a rangokat, amelyek előhívhatják a panelt. Alapértelmezés szerint csak a szerveradminok és az általad engedélyezett rangok használhatják a parancsot.
+8. Az emlékeztetőket a bot a panel csatornájába küldi. A panel gombjait továbbra is a „ klán tag” végződésű rangok használhatják.
 
 ## Parancsok
 - `/aktivitás` – összesített saját idő
@@ -32,4 +32,4 @@
 - `/lezar-aktivitas` – adminisztrátori lezárás
 - `/reset-aktivitas` – megerősítéssel végzett nullázás
 
-**Fontos:** a mérés Discordos bejelentkezésen alapul, nem ellenőrzi automatikusan a játékbeli jelenlétet.
+**Fontos:** a mérés Discordos bejelentkezésen alapul, nem ellenőrzi automatikusan a játékbeli jelenlétet. A klántag-jogosultságot a „ klán tag” végződésű Discord-rangok adják.
