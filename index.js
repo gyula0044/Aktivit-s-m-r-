@@ -201,7 +201,6 @@ client.on("interactionCreate", async interaction => {
    return interaction.reply({content:`📊 ${name==="aktivitás"?"Összesített":name==="napi"?"Mai":name==="heti"?"Heti":"Havi"} aktivitásod: **${fmt(sumFor(guildId,userId,since,now,period))}**`,ephemeral:true});
   }
   if(name==="topaktivitás"||name==="topaktivitas"||name==="topjatekosok"){
-   if(!canUseActivity(interaction)) return interaction.reply(activityAccessDenied);
    const ids=db.prepare("SELECT DISTINCT user_id FROM sessions WHERE guild_id=?").all(guildId).map(x=>x.user_id);
    const ranked=ids.map(id=>({id,time:sumFor(guildId,id,weekStart(),now,"week")}))
     .filter(x=>x.time>0).sort((a,b)=>b.time-a.time).slice(0,10);
