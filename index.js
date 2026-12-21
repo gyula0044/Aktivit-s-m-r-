@@ -193,6 +193,7 @@ async function refreshPanel(guildId) {
  } catch (e) { console.error("Panel refresh failed:",e.message); }
 }
 const commands = [
+ new SlashCommandBuilder().setName("parancsok").setDescription("Az aktivitásmérő összes parancsának súgója"),
  new SlashCommandBuilder().setName("aktivitás").setDescription("Saját összesített játékidőd"),
  new SlashCommandBuilder().setName("napi").setDescription("Mai aktivitásod"),
  new SlashCommandBuilder().setName("heti").setDescription("Heti aktivitásod"),
@@ -276,6 +277,19 @@ client.on("interactionCreate", async interaction => {
   if(!interaction.isChatInputCommand()) return;
   const guildId=interaction.guildId, userId=interaction.user.id, now=Date.now();
   const name=interaction.commandName;
+  if(name==="parancsok"){
+   const help=new EmbedBuilder().setColor(0xD4AF37)
+    .setTitle("📖 ROB RUN HUNGARY | Aktivitás Mérő – Parancsok")
+    .setDescription("A játékidő méréséhez, statisztikákhoz és a panel kezeléséhez használható parancsok.")
+    .addFields(
+     {name:"⏱️ Saját aktivitás",value:"`/aktivitás` – Összesített játékidőd.\n`/napi` – Mai játékidőd.\n`/heti` – Heti játékidőd.\n`/havi` – Havi játékidőd."},
+     {name:"🏆 Statisztikák",value:"`/top` – Nyilvános, összesített toplista minden korábban rögzített játékossal.\n`/aktivitas-jatekos jatekos:` – Egy játékos heti, havi és összesített ideje."},
+     {name:"🟢 Panel és mérés",value:"`/duty csatorna:` – Kiválasztja a panel csatornáját; a panel 10 percenként automatikusan újra megjelenik. A panel gombjaival indítható és lezárható a mérés.\nA mérés 3 órás, 2 óra 55 percnél megerősítést kér."},
+     {name:"🔐 Adminisztrátori parancsok",value:"`/lezar-aktivitas jatekos:` – Egy játékos aktív mérésének lezárása.\n`/reset-aktivitas heti` – Heti idők nullázása.\n`/reset-aktivitas jatekos tag:` – Egy játékos idejének nullázása.\n`/reset-aktivitas teljes` – Minden aktivitási adat nullázása."},
+     {name:"ℹ️ Jogosultságok",value:"A személyes aktivitási parancsokat klántagok és adminisztrátorok használhatják. A `/top` nyilvános. A `/duty` használatát a Szerverbeállítások → Integrációk résznél lehet rangokhoz engedélyezni; a mérési gombok klántagoknak érhetők el."}
+    ).setFooter({text:"Rob Run Hungary • Aktivitás Mérő"});
+   return interaction.reply({embeds:[help],ephemeral:true});
+  }
   if(name==="aktivitás"||name==="napi"||name==="heti"||name==="havi"){
    if(!canUseActivity(interaction)) return interaction.reply(activityAccessDenied);
    const since=name==="napi"?dayStart():name==="heti"?weekStart():name==="havi"?monthStart():0;
