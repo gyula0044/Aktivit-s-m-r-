@@ -9,7 +9,7 @@ const Database = require("better-sqlite3");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const required = ["DISCORD_TOKEN", "CLIENT_ID", "GUILD_ID"];
+const required = ["DISCORD_TOKEN", "GUILD_ID"];
 for (const key of required) if (!process.env[key]) throw new Error("Missing environment variable: " + key);
 
 const dbPath = process.env.DATABASE_PATH || "/data/activity.sqlite";
@@ -143,14 +143,19 @@ const commands = [
    .addSubcommand(s=>s.setName("teljes").setDescription("Minden aktivitási adat nullázása"))
 ];
 async function register() {
+ const guild = await client.guilds.fetch(process.env.GUILD_ID);
  const rest = new REST({version:"10"}).setToken(process.env.DISCORD_TOKEN);
- await rest.put(Routes.applicationGuildCommands(process.env.CLIENT_ID, process.env.GUILD_ID),
+ await rest.put(Routes.applicationGuildCommands(client.user.id, guild.id),
   {body:commands.map(c=>c.toJSON())});
 }
 client.once("ready", async () => {
- console.log(`Activity tracker online: ${client.user.tag}`);
- try { await register(); console.log("Slash commands registered."); }
- catch(e) { console.error("Command registration failed:",e); }
+ console.log(`Activity tracker online: ${client.user.tag} (${client.user.id})`);
+ try {
+  await register();
+  console.log(`Slash commands registered for guild ${process.env.GUILD_ID} using application ${client.user.id}.`);
+ } catch(e) {
+  console.error("Command registration failed. Check that this bot is invited to the configured server with applications.commands scope, and that GUILD_ID is correct:",e); 
+ }
  setInterval(async()=>{ for(const g of client.guilds.cache.values()) await refreshPanel(g.id); await processReminders(); }, 60_000);
  for(const g of client.guilds.cache.values()) await refreshPanel(g.id);
 });
