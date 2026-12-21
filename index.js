@@ -223,6 +223,8 @@ const commands = [
  new SlashCommandBuilder().setName("heti").setDescription("Heti aktivitásod"),
  new SlashCommandBuilder().setName("havi").setDescription("Havi aktivitásod"),
  new SlashCommandBuilder().setName("topaktivitás").setDescription("Heti aktivitási ranglista"),
+  new SlashCommandBuilder().setName("topjatekosok").setDescription("Korábbi játékosok heti toplistája"),
+  new SlashCommandBuilder().setName("topaktivitas").setDescription("Heti aktivitási ranglista"),
  new SlashCommandBuilder().setName("aktivitas-jatekos").setDescription("Egy játékos aktivitása")
    .addUserOption(o=>o.setName("jatekos").setDescription("A játékos").setRequired(true)),
  new SlashCommandBuilder().setName("aktivitas-panel").setDescription("Aktivitásmérő panel közzététele")
@@ -281,13 +283,13 @@ client.on("interactionCreate", async interaction => {
    const period=name==="heti"?"week":"all";
    return interaction.reply({content:`📊 ${name==="aktivitás"?"Összesített":name==="napi"?"Mai":name==="heti"?"Heti":"Havi"} aktivitásod: **${fmt(sumFor(guildId,userId,since,now,period))}**`,ephemeral:true});
   }
-  if(name==="topaktivitás"){
+  if(name==="topaktivitás"||name==="topaktivitas"||name==="topjatekosok"){
    if(!canUseActivity(interaction)) return interaction.reply(activityAccessDenied);
-   const members=await interaction.guild.members.fetch();
-   const ranked=members.filter(m=>!m.user.bot&&hasClanRole(m)).map(m=>({id:m.id,time:sumFor(guildId,m.id,weekStart(),now,"week")}))
+   const ids=db.prepare("SELECT DISTINCT user_id FROM sessions WHERE guild_id=?").all(guildId).map(x=>x.user_id);
+   const ranked=ids.map(id=>({id,time:sumFor(guildId,id,weekStart(),now,"week")}))
     .filter(x=>x.time>0).sort((a,b)=>b.time-a.time).slice(0,10);
-   const desc=ranked.length?ranked.map((x,i)=>`**${i+1}.** <@${x.id}> — ${fmt(x.time)}`).join("\n"):"Ezen a héten még nincs rögzített klántag-aktivitás.";
-   return interaction.reply({embeds:[new EmbedBuilder().setColor(0xD4AF37).setTitle("🏆 Heti klán aktivitási ranglista").setDescription(desc)],ephemeral:true});
+   const desc=ranked.length?ranked.map((x,i)=>`**${i+1}.** <@${x.id}> — ${fmt(x.time)}`).join("\n"):"Ezen a héten még nincs rögzített aktivitás.";
+   return interaction.reply({embeds:[new EmbedBuilder().setColor(0xD4AF37).setTitle("🏆 ROB RUN HUNGARY | TOP JÁTÉKOSOK").setDescription("**A hét legtöbbet játszó 10 játékosa**\n━━━━━━━━━━━━━━━━━━\n"+desc).setFooter({text:"Heti ranglista • A korábban rögzített játékosokat is tartalmazza"})],ephemeral:false});
   }
   if(name==="aktivitas-jatekos"){
    if(!canUseActivity(interaction)) return interaction.reply(activityAccessDenied);
