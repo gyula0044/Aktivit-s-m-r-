@@ -1,4 +1,5 @@
 require("dotenv").config();
+process.env.TZ = process.env.TIME_ZONE || "Europe/Budapest";
 const {
   Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder,
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(guild_id,user_id,started_at);
 `);
+try { db.exec("ALTER TABLE sessions ADD COLUMN reminder_sent_at INTEGER"); } catch (e) { if (!String(e.message).includes("duplicate column")) throw e; }
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
 const fmt = ms => {
@@ -38,6 +40,7 @@ const fmt = ms => {
   return d ? `${d} nap ${String(h).padStart(2,"0")} óra ${String(m).padStart(2,"0")} perc`
     : `${String(h).padStart(2,"0")} óra ${String(m).padStart(2,"0")} perc`;
 };
+const dayStart = (now = new Date()) => { const d = new Date(now); d.setHours(0,0,0,0); return d.getTime(); };
 const weekStart = (now = new Date()) => {
   const d = new Date(now); d.setHours(0,0,0,0);
   const day = (d.getDay()+6)%7; d.setDate(d.getDate()-day); return d.getTime();
@@ -48,7 +51,9 @@ const admin = interaction => {
   return interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) ||
     (role && interaction.member?.roles?.cache?.has(role));
 };
-const isClanRole = role => !!role?.name?.toLocaleLowerCase("hu-HU").endsWith(" klán tag");
+const clanRoleIds = new Set((process.env.CLAN_ROLE_IDS || "").split(",").map(x => x.trim()).filter(Boolean));
+const isClanRole = role => !!role && (clanRoleIds.has(role.id) ||
+  !!role.name?.toLocaleLowerCase("hu-HU").endsWith(" klán tag"));
 const hasClanRole = (member, guild) => {
   const cachedRoles = member?.roles?.cache;
   if (cachedRoles?.some) return cachedRoles.some(isClanRole);
@@ -90,6 +95,30 @@ const panelRow = () => new ActionRowBuilder().addComponents(
   new ButtonBuilder().setCustomId("activity_checkin").setLabel("Játékidő indítása").setStyle(ButtonStyle.Success).setEmoji("▶️"),
   new ButtonBuilder().setCustomId("activity_checkout").setLabel("Játékidő lezárása").setStyle(ButtonStyle.Danger).setEmoji("⏹️")
 );
+async function processReminders() {
+ const now = Date.now();
+ const sessions = db.prepare("SELECT * FROM sessions WHERE ended_at IS NULL").all();
+ for (const session of sessions) {
+  const age = now - session.started_at;
+  if (age >= 2 * 60 * 60 * 1000) {
+   db.prepare("UPDATE sessions SET ended_at=? WHERE id=? AND ended_at IS NULL")
+    .run(session.started_at + 2 * 60 * 60 * 1000, session.id);
+   await refreshPanel(session.guild_id);
+   continue;
+  }
+  if (age >= 115 * 60 * 1000 && !session.reminder_sent_at) {
+   const setting = db.prepare("SELECT channel_id FROM settings WHERE guild_id=?").get(session.guild_id);
+   const channelId = setting?.channel_id || process.env.ACTIVITY_CHANNEL_ID;
+   if (channelId) {
+    try {
+     const channel = await client.channels.fetch(channelId);
+     await channel.send({content:`⏰ <@${session.user_id}>! Hamarosan lejár a 2 órás aktivitási időszakod. Kérjük, a panelen indítsd újra a mérést, ha továbbra is játszol.`});
+    } catch (e) { console.error("Reminder send failed:", e.message); }
+   }
+   db.prepare("UPDATE sessions SET reminder_sent_at=? WHERE id=?").run(now, session.id);
+  }
+ }
+}
 async function refreshPanel(guildId) {
   const setting = db.prepare("SELECT * FROM settings WHERE guild_id=?").get(guildId);
   if (!setting?.channel_id || !setting?.message_id) return;
@@ -101,6 +130,7 @@ async function refreshPanel(guildId) {
 }
 const commands = [
  new SlashCommandBuilder().setName("aktivitás").setDescription("Saját összesített játékidőd"),
+ new SlashCommandBuilder().setName("napi").setDescription("Mai aktivitásod"),
  new SlashCommandBuilder().setName("heti").setDescription("Heti aktivitásod"),
  new SlashCommandBuilder().setName("havi").setDescription("Havi aktivitásod"),
  new SlashCommandBuilder().setName("topaktivitás").setDescription("Heti aktivitási ranglista"),
@@ -124,7 +154,7 @@ client.once("ready", async () => {
  console.log(`Activity tracker online: ${client.user.tag}`);
  try { await register(); console.log("Slash commands registered."); }
  catch(e) { console.error("Command registration failed:",e); }
- setInterval(async()=>{ for(const g of client.guilds.cache.values()) await refreshPanel(g.id); }, 60_000);
+ setInterval(async()=>{ for(const g of client.guilds.cache.values()) await refreshPanel(g.id); await processReminders(); }, 60_000);
  for(const g of client.guilds.cache.values()) await refreshPanel(g.id);
 });
 client.on("interactionCreate", async interaction => {
@@ -133,9 +163,12 @@ client.on("interactionCreate", async interaction => {
    if(!canUseActivity(interaction)) return interaction.reply(activityAccessDenied);
    const guildId=interaction.guildId, userId=interaction.user.id, now=Date.now();
    if(interaction.customId==="activity_checkin"){
-    if(openSession(guildId,userId)) return interaction.reply({content:"Már aktív a mérésed. Előbb zárd le a jelenlegi menetet!",ephemeral:true});
+    const active = openSession(guildId,userId);
+    if(active && now-active.started_at < 115*60*1000)
+     return interaction.reply({content:"Már aktív a mérésed. A 2 órás időszak végéig ne indíts új mérést!",ephemeral:true});
+    if(active) db.prepare("UPDATE sessions SET ended_at=? WHERE id=?").run(now,active.id);
     db.prepare("INSERT INTO sessions(guild_id,user_id,started_at) VALUES(?,?,?)").run(guildId,userId,now);
-    await interaction.reply({content:"✅ Elindítottam a játékidőd mérését!",ephemeral:true});
+    await interaction.reply({content:active ? "🔄 Újraindítottam a 2 órás aktivitási időszakodat!" : "✅ Elindítottam a játékidőd mérését!",ephemeral:true});
    } else if(interaction.customId==="activity_checkout"){
     const active=openSession(guildId,userId);
     if(!active) return interaction.reply({content:"Nincs aktív mérésed.",ephemeral:true});
@@ -147,10 +180,10 @@ client.on("interactionCreate", async interaction => {
   if(!interaction.isChatInputCommand()) return;
   const guildId=interaction.guildId, userId=interaction.user.id, now=Date.now();
   const name=interaction.commandName;
-  if(name==="aktivitás"||name==="heti"||name==="havi"){
+  if(name==="aktivitás"||name==="napi"||name==="heti"||name==="havi"){
    if(!canUseActivity(interaction)) return interaction.reply(activityAccessDenied);
-   const since=name==="heti"?weekStart():name==="havi"?monthStart():0;
-   return interaction.reply({content:`📊 ${name==="aktivitás"?"Összesített":name==="heti"?"Heti":"Havi"} aktivitásod: **${fmt(sumFor(guildId,userId,since,now))}**`,ephemeral:true});
+   const since=name==="napi"?dayStart():name==="heti"?weekStart():name==="havi"?monthStart():0;
+   return interaction.reply({content:`📊 ${name==="aktivitás"?"Összesített":name==="napi"?"Mai":name==="heti"?"Heti":"Havi"} aktivitásod: **${fmt(sumFor(guildId,userId,since,now))}**`,ephemeral:true});
   }
   if(name==="topaktivitás"){
    if(!canUseActivity(interaction)) return interaction.reply(activityAccessDenied);
