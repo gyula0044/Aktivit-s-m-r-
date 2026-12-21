@@ -46,14 +46,10 @@ const weekStart = (now = new Date()) => {
   const day = (d.getDay()+6)%7; d.setDate(d.getDate()-day); return d.getTime();
 };
 const monthStart = (now = new Date()) => new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-const admin = interaction => {
-  const role = process.env.ADMIN_ROLE_ID;
-  return interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) ||
-    (role && interaction.member?.roles?.cache?.has(role));
-};
-const clanRoleIds = new Set((process.env.CLAN_ROLE_IDS || "").split(",").map(x => x.trim()).filter(Boolean));
-const isClanRole = role => !!role && (clanRoleIds.has(role.id) ||
-  !!role.name?.toLocaleLowerCase("hu-HU").endsWith(" klán tag"));
+const admin = interaction =>
+  !!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator);
+const isClanRole = role =>
+  !!role && !!role.name?.toLocaleLowerCase("hu-HU").endsWith(" klán tag");
 const hasClanRole = (member, guild) => {
   const cachedRoles = member?.roles?.cache;
   if (cachedRoles?.some) return cachedRoles.some(isClanRole);
@@ -108,7 +104,7 @@ async function processReminders() {
   }
   if (age >= 115 * 60 * 1000 && !session.reminder_sent_at) {
    const setting = db.prepare("SELECT channel_id FROM settings WHERE guild_id=?").get(session.guild_id);
-   const channelId = setting?.channel_id || process.env.ACTIVITY_CHANNEL_ID;
+   const channelId = setting?.channel_id;
    if (channelId) {
     try {
      const channel = await client.channels.fetch(channelId);
@@ -136,7 +132,8 @@ const commands = [
  new SlashCommandBuilder().setName("topaktivitás").setDescription("Heti aktivitási ranglista"),
  new SlashCommandBuilder().setName("aktivitas-jatekos").setDescription("Egy játékos aktivitása")
    .addUserOption(o=>o.setName("jatekos").setDescription("A játékos").setRequired(true)),
- new SlashCommandBuilder().setName("aktivitas-panel").setDescription("Aktivitásmérő panel közzététele"),
+ new SlashCommandBuilder().setName("aktivitas-panel").setDescription("Aktivitásmérő panel közzététele")
+   .setDefaultMemberPermissions(0),
  new SlashCommandBuilder().setName("lezar-aktivitas").setDescription("Egy játékos aktív mérésének adminisztrátori lezárása")
    .addUserOption(o=>o.setName("jatekos").setDescription("A játékos").setRequired(true)),
  new SlashCommandBuilder().setName("reset-aktivitas").setDescription("Aktivitási adatok nullázása (admin)")
@@ -201,7 +198,6 @@ client.on("interactionCreate", async interaction => {
    return interaction.reply({content:`📊 <@${target.id}> heti aktivitása: **${fmt(sumFor(guildId,target.id,weekStart(),now))}**\nHavi aktivitása: **${fmt(sumFor(guildId,target.id,monthStart(),now))}**\nÖsszesen: **${fmt(sumFor(guildId,target.id,0,now))}**`,ephemeral:true});
   }
   if(name==="aktivitas-panel"){
-   if(!admin(interaction)) return interaction.reply({content:"Ehhez nincs jogosultságod.",ephemeral:true});
    const msg=await interaction.channel.send({embeds:[panelEmbed(guildId)],components:[panelRow()]});
    db.prepare("INSERT INTO settings(guild_id,channel_id,message_id) VALUES(?,?,?) ON CONFLICT(guild_id) DO UPDATE SET channel_id=excluded.channel_id,message_id=excluded.message_id")
     .run(guildId,interaction.channelId,msg.id);
