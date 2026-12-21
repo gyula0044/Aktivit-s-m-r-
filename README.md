@@ -14,7 +14,7 @@
 ## Railway beállítás
 1. Hozz létre egy külön Discord alkalmazást és botot ehhez a szolgáltatáshoz.
 2. Kapcsold be a **Server Members Intent** opciót a Discord Developer Portalon (a toplista tagjainak lekéréséhez).
-3. Állítsd be a Railway változókat: `DISCORD_TOKEN`, `CLIENT_ID`, `GUILD_ID`, valamint `DATABASE_PATH=/data/activity.sqlite`.
+3. Állítsd be a Railway változókat: `DISCORD_TOKEN`, `GUILD_ID`, valamint `DATABASE_PATH=/data/activity.sqlite`. A bot a saját alkalmazásazonosítóját automatikusan a tokenből veszi, ezért külön `CLIENT_ID` nem szükséges.
 4. Csatlakoztass egy Railway Volume-ot a `/data` útvonalhoz.
 5. Indítsd el a szolgáltatást Node.js 20 vagy újabb verzióval.
 6. Discordon nyisd meg: **Szerverbeállítások → Integrációk → Aktivitásmérő bot → Parancsok**.
