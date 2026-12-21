@@ -48,10 +48,14 @@ const admin = interaction => {
   return interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) ||
     (role && interaction.member?.roles?.cache?.has(role));
 };
-const hasClanRole = member => member?.roles?.cache?.some(role =>
-  role.name.toLocaleLowerCase("hu-HU").endsWith(" klán tag")
-) || false;
-const canUseActivity = interaction => admin(interaction) || hasClanRole(interaction.member);
+const isClanRole = role => !!role?.name?.toLocaleLowerCase("hu-HU").endsWith(" klán tag");
+const hasClanRole = (member, guild) => {
+  const cachedRoles = member?.roles?.cache;
+  if (cachedRoles?.some) return cachedRoles.some(isClanRole);
+  const roleIds = Array.isArray(member?.roles) ? member.roles : [];
+  return roleIds.some(id => isClanRole(guild?.roles?.cache?.get(id)));
+};
+const canUseActivity = interaction => admin(interaction) || hasClanRole(interaction.member, interaction.guild);
 const activityAccessDenied = {
   content: "❌ Az aktivitásmérőt csak klántagok használhatják. Előbb csatlakozz egy klánhoz és kapd meg a klánrangot.",
   ephemeral: true
