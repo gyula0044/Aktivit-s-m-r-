@@ -1,7 +1,7 @@
 require("dotenv").config();
 process.env.TZ = process.env.TIME_ZONE || "Europe/Budapest";
 const {
-  Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder,
+  Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder, ChannelType,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder,
   PermissionFlagsBits
 } = require("discord.js");
@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS resets (
  user_id TEXT, reset_at INTEGER NOT NULL, scope TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (
- guild_id TEXT PRIMARY KEY, channel_id TEXT, message_id TEXT
+ guild_id TEXT PRIMARY KEY, channel_id TEXT, message_id TEXT, last_panel_post_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS imports (
  source TEXT PRIMARY KEY, imported_at INTEGER NOT NULL,
@@ -36,6 +36,10 @@ CREATE TABLE IF NOT EXISTS imports (
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(guild_id,user_id,started_at);
 `);
 try { db.exec("ALTER TABLE sessions ADD COLUMN reminder_sent_at INTEGER"); } catch (e) { if (!String(e.message).includes("duplicate column")) throw e; }
+try { db.exec("ALTER TABLE settings ADD COLUMN last_panel_post_at INTEGER"); } catch (e) { if (!String(e.message).includes("duplicate column")) throw e; }
+const SESSION_DURATION_MS = 3 * 60 * 60 * 1000;
+const REMINDER_BEFORE_MS = 5 * 60 * 1000;
+const PANEL_POST_INTERVAL_MS = 10 * 60 * 1000;
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
 
@@ -106,45 +110,98 @@ async function processReminders() {
  const sessions = db.prepare("SELECT * FROM sessions WHERE ended_at IS NULL").all();
  for (const session of sessions) {
   const age = now - session.started_at;
-  if (age >= 2 * 60 * 60 * 1000) {
-   db.prepare("UPDATE sessions SET ended_at=? WHERE id=? AND ended_at IS NULL")
-    .run(session.started_at + 2 * 60 * 60 * 1000, session.id);
-   await refreshPanel(session.guild_id);
-   continue;
-  }
-  if (age >= 115 * 60 * 1000 && !session.reminder_sent_at) {
-   const setting = db.prepare("SELECT channel_id FROM settings WHERE guild_id=?").get(session.guild_id);
-   const channelId = setting?.channel_id;
+  const setting = db.prepare("SELECT channel_id FROM settings WHERE guild_id=?").get(session.guild_id);
+  const channelId = setting?.channel_id;
+
+  if (age >= SESSION_DURATION_MS) {
+   const endedAt = session.started_at + SESSION_DURATION_MS;
+   db.prepare("UPDATE sessions SET ended_at=?,closed_by=? WHERE id=? AND ended_at IS NULL")
+    .run(endedAt,"AUTO_NO_CONFIRM",session.id);
    if (channelId) {
     try {
      const channel = await client.channels.fetch(channelId);
-     await channel.send({content:`⏰ <@${session.user_id}>! Hamarosan lejár a 2 órás aktivitási időszakod. Kérjük, a panelen indítsd újra a mérést, ha továbbra is játszol.`});
-    } catch (e) { console.error("Reminder send failed:", e.message); }
+     await channel.send({
+      content:`⏹️ <@${session.user_id}> játékidőmérését automatikusan lezártam, mert 3 órán belül nem erősítette meg, hogy továbbra is játszik.`,
+      allowedMentions:{users:[session.user_id]}
+     });
+    } catch (e) { console.error("Automatic session close notification failed:", e.message); }
    }
-   db.prepare("UPDATE sessions SET reminder_sent_at=? WHERE id=?").run(now, session.id);
+   await refreshPanel(session.guild_id);
+   continue;
+  }
+
+  if (age >= SESSION_DURATION_MS - REMINDER_BEFORE_MS && !session.reminder_sent_at && channelId) {
+   try {
+    const channel = await client.channels.fetch(channelId);
+    await channel.send({
+     content:`⏰ <@${session.user_id}>! **5 perced van megerősíteni**, hogy még játszol. Ha nem reagálsz, a mérésed 3 óránál automatikusan leáll.`,
+     components:[new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId("activity_confirm:"+session.id)
+       .setLabel("Még játszom – folytatás").setEmoji("✅").setStyle(ButtonStyle.Success)
+     )],
+     allowedMentions:{users:[session.user_id]}
+    });
+    db.prepare("UPDATE sessions SET reminder_sent_at=? WHERE id=? AND ended_at IS NULL").run(now,session.id);
+   } catch (e) { console.error("Reminder send failed:", e.message); }
   }
  }
 }
+async function publishPanel(guildId, requestedChannelId=null) {
+ const setting = db.prepare("SELECT * FROM settings WHERE guild_id=?").get(guildId);
+ const channelId = requestedChannelId || setting?.channel_id;
+ if (!channelId) return null;
+ try {
+  const channel = await client.channels.fetch(channelId);
+  if (!channel?.isTextBased() || typeof channel.send !== "function") {
+   console.error("Duty panel channel is not a text channel:",channelId);
+   return null;
+  }
+  const message = await channel.send({embeds:[panelEmbed(guildId)],components:[panelRow()]});
+  const now=Date.now();
+  db.prepare(`INSERT INTO settings(guild_id,channel_id,message_id,last_panel_post_at)
+   VALUES(?,?,?,?)
+   ON CONFLICT(guild_id) DO UPDATE SET
+    channel_id=excluded.channel_id,message_id=excluded.message_id,last_panel_post_at=excluded.last_panel_post_at`)
+   .run(guildId,channelId,message.id,now);
+
+  if (setting?.message_id && setting.message_id!==message.id) {
+   try {
+    const oldChannel = await client.channels.fetch(setting.channel_id || channelId);
+    const oldMessage = await oldChannel.messages.fetch(setting.message_id);
+    await oldMessage.edit({components:[]});
+   } catch (e) { console.error("Previous duty panel cleanup failed:",e.message); }
+  }
+  return message;
+ } catch (e) {
+  console.error("Duty panel publish failed:",e.message);
+  return null;
+ }
+}
+async function maybePublishScheduledPanel(guildId) {
+ const setting=db.prepare("SELECT channel_id,last_panel_post_at FROM settings WHERE guild_id=?").get(guildId);
+ if (!setting?.channel_id) return;
+ if (!setting.last_panel_post_at || Date.now()-setting.last_panel_post_at>=PANEL_POST_INTERVAL_MS)
+  await publishPanel(guildId,setting.channel_id);
+}
 async function refreshPanel(guildId) {
-  const setting = db.prepare("SELECT * FROM settings WHERE guild_id=?").get(guildId);
-  if (!setting?.channel_id || !setting?.message_id) return;
-  try {
-    const channel = await client.channels.fetch(setting.channel_id);
-    const message = await channel.messages.fetch(setting.message_id);
-    await message.edit({embeds:[panelEmbed(guildId)], components:[panelRow()]});
-  } catch (e) { console.error("Panel refresh failed:", e.message); }
+ const setting = db.prepare("SELECT * FROM settings WHERE guild_id=?").get(guildId);
+ if (!setting?.channel_id || !setting?.message_id) return;
+ try {
+  const channel = await client.channels.fetch(setting.channel_id);
+  const message = await channel.messages.fetch(setting.message_id);
+  await message.edit({embeds:[panelEmbed(guildId)],components:[panelRow()]});
+ } catch (e) { console.error("Panel refresh failed:",e.message); }
 }
 const commands = [
  new SlashCommandBuilder().setName("aktivitás").setDescription("Saját összesített játékidőd"),
  new SlashCommandBuilder().setName("napi").setDescription("Mai aktivitásod"),
  new SlashCommandBuilder().setName("heti").setDescription("Heti aktivitásod"),
  new SlashCommandBuilder().setName("havi").setDescription("Havi aktivitásod"),
- new SlashCommandBuilder().setName("topaktivitás").setDescription("Heti aktivitási ranglista"),
-  new SlashCommandBuilder().setName("topjatekosok").setDescription("Korábbi játékosok heti toplistája"),
-  new SlashCommandBuilder().setName("topaktivitas").setDescription("Heti aktivitási ranglista"),
+ new SlashCommandBuilder().setName("top").setDescription("Minden korábban rögzített játékos összesített játékideje"),
  new SlashCommandBuilder().setName("aktivitas-jatekos").setDescription("Egy játékos aktivitása")
    .addUserOption(o=>o.setName("jatekos").setDescription("A játékos").setRequired(true)),
- new SlashCommandBuilder().setName("aktivitas-panel").setDescription("Aktivitásmérő panel közzététele")
+ new SlashCommandBuilder().setName("duty").setDescription("Aktivitásmérő panel és automatikus csatorna beállítása")
+   .addChannelOption(o=>o.setName("csatorna").setDescription("A csatorna, ahová 10 percenként kikerül a panel").addChannelTypes(ChannelType.GuildText,ChannelType.GuildAnnouncement).setRequired(true))
    .setDefaultMemberPermissions(0),
  new SlashCommandBuilder().setName("lezar-aktivitas").setDescription("Egy játékos aktív mérésének adminisztrátori lezárása")
    .addUserOption(o=>o.setName("jatekos").setDescription("A játékos").setRequired(true)),
@@ -168,21 +225,46 @@ client.once("ready", async () => {
  } catch(e) {
   console.error("Command registration failed. Check that this bot is invited to the configured server with applications.commands scope, and that GUILD_ID is correct:",e); 
  }
- setInterval(async()=>{ for(const g of client.guilds.cache.values()) await refreshPanel(g.id); await processReminders(); }, 60_000);
+ setInterval(async()=>{
+  for(const g of client.guilds.cache.values()) {
+   await maybePublishScheduledPanel(g.id);
+   await refreshPanel(g.id);
+  }
+  await processReminders();
+ }, 60_000);
  for(const g of client.guilds.cache.values()) await refreshPanel(g.id);
 });
 client.on("interactionCreate", async interaction => {
  try {
+  if (interaction.isButton() && interaction.customId.startsWith("activity_confirm:")) {
+   const sessionId=interaction.customId.slice("activity_confirm:".length);
+   const active=db.prepare("SELECT * FROM sessions WHERE id=? AND guild_id=? AND user_id=? AND ended_at IS NULL")
+    .get(Number(sessionId),interaction.guildId,interaction.user.id);
+   if(!active) return interaction.reply({content:"Ez a mérés már lezárult, vagy nem a te megerősítésed.",ephemeral:true});
+   const now=Date.now();
+   if(now-active.started_at>=SESSION_DURATION_MS) {
+    db.prepare("UPDATE sessions SET ended_at=?,closed_by=? WHERE id=? AND ended_at IS NULL")
+     .run(active.started_at+SESSION_DURATION_MS,"AUTO_NO_CONFIRM",active.id);
+    await interaction.reply({content:"⏹️ Lejárt a 3 órás időszak, a mérésed lezárult. Indíts új mérést a duty panelen.",ephemeral:true});
+    await refreshPanel(interaction.guildId);
+    return;
+   }
+   db.prepare("UPDATE sessions SET ended_at=?,closed_by=? WHERE id=?").run(now,"CONFIRMED_RENEWAL",active.id);
+   db.prepare("INSERT INTO sessions(guild_id,user_id,started_at) VALUES(?,?,?)").run(interaction.guildId,interaction.user.id,now);
+   await interaction.reply({content:"✅ Köszönöm! A játékidőmérés újabb 3 órára folytatódik.",ephemeral:true});
+   await refreshPanel(interaction.guildId);
+   return;
+  }
   if (interaction.isButton() && ["activity_checkin","activity_checkout"].includes(interaction.customId)) {
    if(!canUseActivity(interaction)) return interaction.reply(activityAccessDenied);
    const guildId=interaction.guildId, userId=interaction.user.id, now=Date.now();
    if(interaction.customId==="activity_checkin"){
     const active = openSession(guildId,userId);
-    if(active && now-active.started_at < 115*60*1000)
-     return interaction.reply({content:"Már aktív a mérésed. A 2 órás időszak végéig ne indíts új mérést!",ephemeral:true});
+    if(active && now-active.started_at < SESSION_DURATION_MS-REMINDER_BEFORE_MS)
+     return interaction.reply({content:"Már aktív a mérésed. A 3 órás időszak végéig ne indíts új mérést!",ephemeral:true});
     if(active) db.prepare("UPDATE sessions SET ended_at=? WHERE id=?").run(now,active.id);
     db.prepare("INSERT INTO sessions(guild_id,user_id,started_at) VALUES(?,?,?)").run(guildId,userId,now);
-    await interaction.reply({content:active ? "🔄 Újraindítottam a 2 órás aktivitási időszakodat!" : "✅ Elindítottam a játékidőd mérését!",ephemeral:true});
+    await interaction.reply({content:active ? "🔄 Újraindítottam a 3 órás aktivitási időszakodat!" : "✅ Elindítottam a játékidőd mérését!",ephemeral:true});
    } else if(interaction.customId==="activity_checkout"){
     const active=openSession(guildId,userId);
     if(!active) return interaction.reply({content:"Nincs aktív mérésed.",ephemeral:true});
@@ -200,12 +282,28 @@ client.on("interactionCreate", async interaction => {
    const period=name==="heti"?"week":"all";
    return interaction.reply({content:`📊 ${name==="aktivitás"?"Összesített":name==="napi"?"Mai":name==="heti"?"Heti":"Havi"} aktivitásod: **${fmt(sumFor(guildId,userId,since,now,period))}**`,ephemeral:true});
   }
-  if(name==="topaktivitás"||name==="topaktivitas"||name==="topjatekosok"){
+  if(name==="top"){
    const ids=db.prepare("SELECT DISTINCT user_id FROM sessions WHERE guild_id=?").all(guildId).map(x=>x.user_id);
-   const ranked=ids.map(id=>({id,time:sumFor(guildId,id,weekStart(),now,"week")}))
-    .filter(x=>x.time>0).sort((a,b)=>b.time-a.time).slice(0,10);
-   const desc=ranked.length?ranked.map((x,i)=>`**${i+1}.** <@${x.id}> — ${fmt(x.time)}`).join("\n"):"Ezen a héten még nincs rögzített aktivitás.";
-   return interaction.reply({embeds:[new EmbedBuilder().setColor(0xD4AF37).setTitle("🏆 ROB RUN HUNGARY | TOP JÁTÉKOSOK").setDescription("**A hét legtöbbet játszó 10 játékosa**\n━━━━━━━━━━━━━━━━━━\n"+desc).setFooter({text:"Heti ranglista • A korábban rögzített játékosokat is tartalmazza"})],ephemeral:false});
+   const ranked=ids.map(id=>({id,time:sumFor(guildId,id,0,now,"all")}))
+    .filter(x=>x.time>0).sort((a,b)=>b.time-a.time);
+   const pageSize=25;
+   const pages=[];
+   for(let i=0;i<ranked.length;i+=pageSize) {
+    const page=ranked.slice(i,i+pageSize);
+    const lines=page.map((x,j)=>`**${i+j+1}.** <@${x.id}> — **${fmt(x.time)}**`).join("\n");
+    pages.push(new EmbedBuilder().setColor(0xD4AF37)
+     .setTitle("🏆 ROB RUN HUNGARY | ÖSSZESÍTETT TOP JÁTÉKOSOK")
+     .setDescription(lines)
+     .setFooter({text:`Összesen ${ranked.length} játékos • ${i+1}–${i+page.length}. hely`}));
+   }
+   if(!pages.length) pages.push(new EmbedBuilder().setColor(0xD4AF37).setTitle("🏆 ÖSSZESÍTETT TOP JÁTÉKOSOK").setDescription("Még nincs elmentett játékidő."));
+   await interaction.deferReply({ephemeral:false});
+   for(let i=0;i<pages.length;i+=10) {
+    const embeds=pages.slice(i,i+10);
+    if(i===0) await interaction.editReply({embeds,allowedMentions:{parse:[]}});
+    else await interaction.followUp({embeds,allowedMentions:{parse:[]}});
+   }
+   return;
   }
   if(name==="aktivitas-jatekos"){
    if(!canUseActivity(interaction)) return interaction.reply(activityAccessDenied);
@@ -214,11 +312,13 @@ client.on("interactionCreate", async interaction => {
    if(!targetMember || (!hasClanRole(targetMember)&&!admin(interaction))) return interaction.reply({content:"Csak klántag aktivitását kérheted le.",ephemeral:true});
    return interaction.reply({content:`📊 <@${target.id}> heti aktivitása: **${fmt(sumFor(guildId,target.id,weekStart(),now,"week"))}**\nHavi aktivitása: **${fmt(sumFor(guildId,target.id,monthStart(),now,"all"))}**\nÖsszesen: **${fmt(sumFor(guildId,target.id,0,now,"all"))}**`,ephemeral:true});
   }
-  if(name==="aktivitas-panel"){
-   const msg=await interaction.channel.send({embeds:[panelEmbed(guildId)],components:[panelRow()]});
-   db.prepare("INSERT INTO settings(guild_id,channel_id,message_id) VALUES(?,?,?) ON CONFLICT(guild_id) DO UPDATE SET channel_id=excluded.channel_id,message_id=excluded.message_id")
-    .run(guildId,interaction.channelId,msg.id);
-   return interaction.reply({content:"✅ Az aktivitásmérő panel kikerült.",ephemeral:true});
+  if(name==="duty"){
+   const selected=interaction.options.getChannel("csatorna",true);
+   if(!selected.isTextBased()||typeof selected.send!=="function")
+    return interaction.reply({content:"Válassz egy szöveges csatornát.",ephemeral:true});
+   const message=await publishPanel(guildId,selected.id);
+   if(!message) return interaction.reply({content:"Nem sikerült közzétenni a panelt. Ellenőrizd, hogy a bot láthatja és írhatja-e a csatornát.",ephemeral:true});
+   return interaction.reply({content:`✅ A duty panel beállítva: ${selected}. A bot 10 percenként új panelt tesz közzé ebben a csatornában.`,ephemeral:true});
   }
   if(name==="lezar-aktivitas"){
    if(!admin(interaction)) return interaction.reply({content:"Ehhez nincs jogosultságod.",ephemeral:true});
