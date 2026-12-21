@@ -8,8 +8,6 @@ const {
 const Database = require("better-sqlite3");
 const fs = require("node:fs");
 const path = require("node:path");
-const http = require("node:http");
-const crypto = require("node:crypto");
 
 const required = ["DISCORD_TOKEN", "GUILD_ID"];
 for (const key of required) if (!process.env[key]) throw new Error("Missing environment variable: " + key);
@@ -41,88 +39,7 @@ try { db.exec("ALTER TABLE sessions ADD COLUMN reminder_sent_at INTEGER"); } cat
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
 
-function startLegacyImportReceiver() {
- const secret = process.env.ACTIVITY_MIGRATION_SECRET || "";
- if (!secret) return;
- const port = Number(process.env.MIGRATION_PORT || 8080);
- const route = "/internal/activity-import";
- const server = http.createServer(async (req, res) => {
-  const reply = (status, body) => {
-   res.writeHead(status, {"content-type":"application/json","cache-control":"no-store"});
-   res.end(JSON.stringify(body));
-  };
-  if (req.method !== "POST" || req.url !== route) return reply(404,{error:"not_found"});
-  const auth = String(req.headers.authorization || "");
-  const supplied = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-  const a = Buffer.from(supplied), b = Buffer.from(secret);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a,b)) return reply(401,{error:"unauthorized"});
-  try {
-   const chunks=[]; let bytes=0;
-   for await (const chunk of req) {
-    bytes += chunk.length;
-    if (bytes > 10 * 1024 * 1024) return reply(413,{error:"payload_too_large"});
-    chunks.push(chunk);
-   }
-   const payload=JSON.parse(Buffer.concat(chunks).toString("utf8"));
-   const data=payload?.data;
-   if (!data || !Array.isArray(data.sessions) || !Array.isArray(data.resets) || !data.settings || typeof data.settings !== "object")
-    return reply(400,{error:"invalid_payload"});
-   const source=String(payload.source || "raid-bot-activity.json");
-   if (db.prepare("SELECT source FROM imports WHERE source=?").get(source))
-    return reply(409,{error:"already_imported",source});
-   const validId = value => typeof value === "string" && /^\d{5,25}$/.test(value);
-   const now=Date.now(), maxFuture=now+5*60*1000;
-   const preparedSessions=data.sessions.map((s,index)=>{
-    const guild=String(s.guild_id||""), user=String(s.user_id||"");
-    const start=Number(s.started_at);
-    if(!validId(guild)||!validId(user)||!Number.isFinite(start)||start<=0||start>maxFuture)
-     throw new Error("invalid_session_record_"+index);
-    let end=s.ended_at==null?null:Number(s.ended_at);
-    let closedBy=s.closed_by==null?null:String(s.closed_by);
-    if(end!==null&&(!Number.isFinite(end)||end<start||end>maxFuture))
-     throw new Error("invalid_session_end_"+index);
-    if(end===null){
-     const last=Number(s.last_checkin_at||start);
-     end=Math.min(now,Math.max(start,last)+2*60*60*1000);
-     closedBy="MIGRATION_AUTO_CLOSED";
-    }
-    const reminder=s.reminder_sent_at==null?null:Number(s.reminder_sent_at);
-    if(reminder!==null&&!Number.isFinite(reminder))throw new Error("invalid_reminder_"+index);
-    return {guild,user,start,end,closedBy,reminder};
-   });
-   const preparedResets=data.resets.map((r,index)=>{
-    const guild=String(r.guild_id||""), user=r.user_id==null?null:String(r.user_id);
-    const at=Number(r.reset_at), scope=String(r.scope||"");
-    if(!validId(guild)||(user!==null&&!validId(user))||!Number.isFinite(at)||at<=0||at>maxFuture||
-      !["teljes","jatekos","heti"].includes(scope)) throw new Error("invalid_reset_record_"+index);
-    return {guild,user,at,scope};
-   });
-   const dbBackup=dbPath+".pre-legacy-import-"+now+".sqlite";
-   await db.backup(dbBackup);
-   const insert= db.transaction(()=>{
-    const addSession=db.prepare("INSERT INTO sessions(guild_id,user_id,started_at,ended_at,closed_by,reminder_sent_at) VALUES(?,?,?,?,?,?)");
-    for(const s of preparedSessions)addSession.run(s.guild,s.user,s.start,s.end,s.closedBy,s.reminder);
-    const addReset=db.prepare("INSERT INTO resets(guild_id,user_id,reset_at,scope) VALUES(?,?,?,?)");
-    for(const r of preparedResets)addReset.run(r.guild,r.user,r.at,r.scope);
-    const closed=preparedSessions.filter(s=>s.closedBy==="MIGRATION_AUTO_CLOSED").length;
-    db.prepare("INSERT INTO imports(source,imported_at,sessions_count,resets_count,active_sessions_closed) VALUES(?,?,?,?,?)")
-     .run(source,now,preparedSessions.length,preparedResets.length,closed);
-    return {sessions:preparedSessions.length,resets:preparedResets.length,activeSessionsClosed:closed,
-      uniquePlayers:new Set(preparedSessions.map(s=>s.guild+":"+s.user)).size,
-      guilds:new Set(preparedSessions.map(s=>s.guild)).size, backup:dbBackup};
-   });
-   const result=insert();
-   console.log("Legacy activity import completed:",JSON.stringify({source,sessions:result.sessions,resets:result.resets,activeSessionsClosed:result.activeSessionsClosed,uniquePlayers:result.uniquePlayers,guilds:result.guilds}));
-   return reply(200,{ok:true,...result});
-  } catch(e) {
-   console.error("Legacy activity import failed:",e.message);
-   return reply(400,{error:"import_failed",message:e.message});
-  }
- });
- server.listen(port,"0.0.0.0",()=>console.log("Temporary legacy activity import receiver listening on port",port));
- server.on("error",e=>console.error("Activity import receiver error:",e.message));
-}
-startLegacyImportReceiver();
+
 const fmt = ms => {
   const total = Math.max(0, Math.floor(ms / 1000));
   const d = Math.floor(total / 86400), h = Math.floor((total % 86400) / 3600);
