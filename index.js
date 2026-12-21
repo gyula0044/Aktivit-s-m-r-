@@ -48,6 +48,18 @@ const admin = interaction => {
   return interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) ||
     (role && interaction.member?.roles?.cache?.has(role));
 };
+const isClanRole = role => !!role?.name?.toLocaleLowerCase("hu-HU").endsWith(" klán tag");
+const hasClanRole = (member, guild) => {
+  const cachedRoles = member?.roles?.cache;
+  if (cachedRoles?.some) return cachedRoles.some(isClanRole);
+  const roleIds = Array.isArray(member?.roles) ? member.roles : [];
+  return roleIds.some(id => isClanRole(guild?.roles?.cache?.get(id)));
+};
+const canUseActivity = interaction => admin(interaction) || hasClanRole(interaction.member, interaction.guild);
+const activityAccessDenied = {
+  content: "❌ Az aktivitásmérőt csak klántagok használhatják. Előbb csatlakozz egy klánhoz és kapd meg a klánrangot.",
+  ephemeral: true
+};
 const latestReset = (guildId, userId, since) => {
   const row = db.prepare(`SELECT MAX(reset_at) AS t FROM resets
     WHERE guild_id=? AND reset_at>=? AND (user_id IS NULL OR user_id=?)`).get(guildId, since, userId);
@@ -68,9 +80,9 @@ const openSession = (guildId, userId) => db.prepare("SELECT * FROM sessions WHER
   .get(guildId, userId);
 const panelEmbed = guildId => {
   const rows = activeRows(guildId), now = Date.now();
-  const body = rows.length ? rows.map(x => `🟢 <@ ${x.user_id}> — **${fmt(now-x.started_at)}**`.replace("<@ ", "<@")).join("\\n") : "Jelenleg senki nincs bejelentkezve.";
-  return new EmbedBuilder().setColor(0xD4AF37).setTitle("ROB RUN – Aktivitásmérő")
-    .setDescription("A **Játékidő indítása** gombbal kezdd el a mérést, a **Játékidő lezárása** gombbal fejezd be.\\n\\n**Jelenleg aktív játékosok:**\\n"+body)
+  const body = rows.length ? rows.map(x => `🟢 <@${x.user_id}> — **${fmt(now-x.started_at)}**`).join("\n") : "Jelenleg senki nincs bejelentkezve.";
+  return new EmbedBuilder().setColor(0xD4AF37).setTitle("ROB RUN – Klán aktivitásmérő")
+    .setDescription("A panelt a klánranggal rendelkező tagok használhatják.\nA **Játékidő indítása** gombbal kezdd el a mérést, a **Játékidő lezárása** gombbal fejezd be.\n\n**Jelenleg aktív klántagok:**\n"+body)
     .setFooter({text:"A mérés Discordos bejelentkezésen alapul, nem ellenőrzi automatikusan a játékbeli jelenlétet."})
     .setTimestamp();
 };
@@ -117,7 +129,8 @@ client.once("ready", async () => {
 });
 client.on("interactionCreate", async interaction => {
  try {
-  if (interaction.isButton()) {
+  if (interaction.isButton() && ["activity_checkin","activity_checkout"].includes(interaction.customId)) {
+   if(!canUseActivity(interaction)) return interaction.reply(activityAccessDenied);
    const guildId=interaction.guildId, userId=interaction.user.id, now=Date.now();
    if(interaction.customId==="activity_checkin"){
     if(openSession(guildId,userId)) return interaction.reply({content:"Már aktív a mérésed. Előbb zárd le a jelenlegi menetet!",ephemeral:true});
@@ -135,19 +148,24 @@ client.on("interactionCreate", async interaction => {
   const guildId=interaction.guildId, userId=interaction.user.id, now=Date.now();
   const name=interaction.commandName;
   if(name==="aktivitás"||name==="heti"||name==="havi"){
+   if(!canUseActivity(interaction)) return interaction.reply(activityAccessDenied);
    const since=name==="heti"?weekStart():name==="havi"?monthStart():0;
    return interaction.reply({content:`📊 ${name==="aktivitás"?"Összesített":name==="heti"?"Heti":"Havi"} aktivitásod: **${fmt(sumFor(guildId,userId,since,now))}**`,ephemeral:true});
   }
   if(name==="topaktivitás"){
+   if(!canUseActivity(interaction)) return interaction.reply(activityAccessDenied);
    const members=await interaction.guild.members.fetch();
-   const ranked=members.filter(m=>!m.user.bot).map(m=>({id:m.id,time:sumFor(guildId,m.id,weekStart(),now)}))
+   const ranked=members.filter(m=>!m.user.bot&&hasClanRole(m)).map(m=>({id:m.id,time:sumFor(guildId,m.id,weekStart(),now)}))
     .filter(x=>x.time>0).sort((a,b)=>b.time-a.time).slice(0,10);
-   const desc=ranked.length?ranked.map((x,i)=>`**${i+1}.** <@${x.id}> — ${fmt(x.time)}`).join("\\n"):"Ezen a héten még nincs rögzített aktivitás.";
-   return interaction.reply({embeds:[new EmbedBuilder().setColor(0xD4AF37).setTitle("🏆 Heti aktivitási ranglista").setDescription(desc)],ephemeral:true});
+   const desc=ranked.length?ranked.map((x,i)=>`**${i+1}.** <@${x.id}> — ${fmt(x.time)}`).join("\n"):"Ezen a héten még nincs rögzített klántag-aktivitás.";
+   return interaction.reply({embeds:[new EmbedBuilder().setColor(0xD4AF37).setTitle("🏆 Heti klán aktivitási ranglista").setDescription(desc)],ephemeral:true});
   }
   if(name==="aktivitas-jatekos"){
+   if(!canUseActivity(interaction)) return interaction.reply(activityAccessDenied);
    const target=interaction.options.getUser("jatekos");
-   return interaction.reply({content:`📊 <@${target.id}> heti aktivitása: **${fmt(sumFor(guildId,target.id,weekStart(),now))}**\\nHavi aktivitása: **${fmt(sumFor(guildId,target.id,monthStart(),now))}**\\nÖsszesen: **${fmt(sumFor(guildId,target.id,0,now))}**`,ephemeral:true});
+   const targetMember=await interaction.guild.members.fetch(target.id).catch(()=>null);
+   if(!targetMember || (!hasClanRole(targetMember)&&!admin(interaction))) return interaction.reply({content:"Csak klántag aktivitását kérheted le.",ephemeral:true});
+   return interaction.reply({content:`📊 <@${target.id}> heti aktivitása: **${fmt(sumFor(guildId,target.id,weekStart(),now))}**\nHavi aktivitása: **${fmt(sumFor(guildId,target.id,monthStart(),now))}**\nÖsszesen: **${fmt(sumFor(guildId,target.id,0,now))}**`,ephemeral:true});
   }
   if(name==="aktivitas-panel"){
    if(!admin(interaction)) return interaction.reply({content:"Ehhez nincs jogosultságod.",ephemeral:true});
