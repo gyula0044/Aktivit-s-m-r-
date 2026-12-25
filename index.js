@@ -73,7 +73,7 @@ const configuredActivityRoleId = guildId =>
   db.prepare("SELECT allowed_role_id FROM settings WHERE guild_id=?").get(guildId)?.allowed_role_id || null;
 const hasActivityRole = (member, guildId) => {
   const roleId = configuredActivityRoleId(guildId);
-  if (!roleId) return hasClanRole(member, member?.guild);
+  if (!roleId) return hasClanRole(member, member?.guild || client.guilds.cache.get(guildId));
   const cachedRoles = member?.roles?.cache;
   if (cachedRoles?.has) return cachedRoles.has(roleId);
   const roleIds = Array.isArray(member?.roles) ? member.roles : [];
