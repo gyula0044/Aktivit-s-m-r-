@@ -109,7 +109,7 @@ const panelEmbed = guildId => {
   const rows = activeRows(guildId), now = Date.now();
   const body = rows.length ? rows.map(x => `🟢 <@${x.user_id}> — **${fmt(now-x.started_at)}**`).join("\n") : "Jelenleg senki nincs bejelentkezve.";
   return new EmbedBuilder().setColor(0xD4AF37).setTitle("ROB RUN – Klán aktivitásmérő")
-    .setDescription((configuredActivityRoleId(guildId) ? "A <@&"+configuredActivityRoleId(guildId)+"> rang tagjai használhatják a panelt." : "A klánranggal rendelkező tagok használhatják a panelt.")+"\\nA **Játékidő indítása** gombbal kezdd el a mérést, a **Játékidő lezárása** gombbal fejezd be.\\n\\n**Jelenleg aktív tagok:**\\n"+body)
+    .setDescription((configuredActivityRoleId(guildId) ? "A <@&"+configuredActivityRoleId(guildId)+"> rang tagjai használhatják a panelt." : "A klánranggal rendelkező tagok használhatják a panelt.")+"\nA **Játékidő indítása** gombbal kezdd el a mérést, a **Játékidő lezárása** gombbal fejezd be.\n\n**Jelenleg aktív tagok:**\n"+body)
     .setFooter({text:"A mérés Discordos bejelentkezésen alapul, nem ellenőrzi automatikusan a játékbeli jelenlétet."})
     .setTimestamp();
 };
