@@ -26,8 +26,10 @@ CREATE TABLE IF NOT EXISTS resets (
  user_id TEXT, reset_at INTEGER NOT NULL, scope TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (
- guild_id TEXT PRIMARY KEY, channel_id TEXT, message_id TEXT, last_panel_post_at INTEGER
+ guild_id TEXT PRIMARY KEY, channel_id TEXT, message_id TEXT, last_panel_post_at INTEGER,
+ allowed_role_id TEXT
 );
+try { db.exec("ALTER TABLE settings ADD COLUMN allowed_role_id TEXT"); } catch (e) { if (!String(e.message).includes("duplicate column")) throw e; }
 CREATE TABLE IF NOT EXISTS imports (
  source TEXT PRIMARY KEY, imported_at INTEGER NOT NULL,
  sessions_count INTEGER NOT NULL, resets_count INTEGER NOT NULL,
@@ -67,9 +69,19 @@ const hasClanRole = (member, guild) => {
   const roleIds = Array.isArray(member?.roles) ? member.roles : [];
   return roleIds.some(id => isClanRole(guild?.roles?.cache?.get(id)));
 };
-const canUseActivity = interaction => admin(interaction) || hasClanRole(interaction.member, interaction.guild);
+const configuredActivityRoleId = guildId =>
+  db.prepare("SELECT allowed_role_id FROM settings WHERE guild_id=?").get(guildId)?.allowed_role_id || null;
+const hasActivityRole = (member, guildId) => {
+  const roleId = configuredActivityRoleId(guildId);
+  if (!roleId) return hasClanRole(member, member?.guild);
+  const cachedRoles = member?.roles?.cache;
+  if (cachedRoles?.has) return cachedRoles.has(roleId);
+  const roleIds = Array.isArray(member?.roles) ? member.roles : [];
+  return roleIds.includes(roleId);
+};
+const canUseActivity = interaction => admin(interaction) || hasActivityRole(interaction.member, interaction.guildId);
 const activityAccessDenied = {
-  content: "❌ Az aktivitásmérőt csak klántagok használhatják. Előbb csatlakozz egy klánhoz és kapd meg a klánrangot.",
+  content: "❌ Nincs jogosultságod az aktivitásmérő használatához. Kérd az adminisztrátortól a beállított aktivitásmérő rangot.",
   ephemeral: true
 };
 const latestReset = (guildId, userId, since, period = "all") => {
@@ -204,6 +216,11 @@ const commands = [
  new SlashCommandBuilder().setName("duty").setDescription("Aktivitásmérő panel és automatikus csatorna beállítása")
    .addChannelOption(o=>o.setName("csatorna").setDescription("A csatorna, ahová 10 percenként kikerül a panel").addChannelTypes(ChannelType.GuildText,ChannelType.GuildAnnouncement).setRequired(true))
    .setDefaultMemberPermissions(0),
+ new SlashCommandBuilder().setName("aktivitás-jogosultság").setDescription("Beállítja, melyik rang használhatja az aktivitásmérőt")
+   .setDefaultMemberPermissions(0)
+   .addSubcommand(sub=>sub.setName("beallit").setDescription("Aktivitásmérő rang kiválasztása")
+    .addRoleOption(o=>o.setName("rang").setDescription("Ezt a rangot kapó tagok használhatják").setRequired(true)))
+   .addSubcommand(sub=>sub.setName("torol").setDescription("Visszaállítás az alapértelmezett klánrangra")),
  new SlashCommandBuilder().setName("lezar-aktivitas").setDescription("Egy játékos aktív mérésének adminisztrátori lezárása")
    .addUserOption(o=>o.setName("jatekos").setDescription("A játékos").setRequired(true)),
  new SlashCommandBuilder().setName("reset-aktivitas").setDescription("Aktivitási adatok nullázása (admin)")
@@ -242,6 +259,7 @@ client.on("interactionCreate", async interaction => {
    const active=db.prepare("SELECT * FROM sessions WHERE id=? AND guild_id=? AND user_id=? AND ended_at IS NULL")
     .get(Number(sessionId),interaction.guildId,interaction.user.id);
    if(!active) return interaction.reply({content:"Ez a mérés már lezárult, vagy nem a te megerősítésed.",ephemeral:true});
+   if(!canUseActivity(interaction)) return interaction.reply(activityAccessDenied);
    const now=Date.now();
    if(now-active.started_at>=SESSION_DURATION_MS) {
     db.prepare("UPDATE sessions SET ended_at=?,closed_by=? WHERE id=? AND ended_at IS NULL")
@@ -277,6 +295,22 @@ client.on("interactionCreate", async interaction => {
   if(!interaction.isChatInputCommand()) return;
   const guildId=interaction.guildId, userId=interaction.user.id, now=Date.now();
   const name=interaction.commandName;
+  if(name==="aktivitás-jogosultság"){
+   if(!admin(interaction)) return interaction.reply({content:"Ehhez rendszergazdai jogosultság szükséges.",ephemeral:true});
+   const sub=interaction.options.getSubcommand();
+   if(sub==="beallit"){
+    const role=interaction.options.getRole("rang",true);
+    if(role.managed) return interaction.reply({content:"Ezt a bot által kezelt rangot nem lehet kiválasztani.",ephemeral:true});
+    db.prepare(`INSERT INTO settings(guild_id,allowed_role_id) VALUES(?,?)
+     ON CONFLICT(guild_id) DO UPDATE SET allowed_role_id=excluded.allowed_role_id`)
+     .run(interaction.guildId,role.id);
+    await refreshPanel(interaction.guildId);
+    return interaction.reply({content:`✅ Az aktivitásmérőt mostantól a ${role} rang tagjai és az adminisztrátorok használhatják. A korábbi klánrang-alapú hozzáférés felülíródott.`,ephemeral:true,allowedMentions:{parse:[]}});
+   }
+   db.prepare("UPDATE settings SET allowed_role_id=NULL WHERE guild_id=?").run(interaction.guildId);
+   await refreshPanel(interaction.guildId);
+   return interaction.reply({content:"✅ Visszaállítottam az alapértelmezett jogosultságot: a klánranggal rendelkező tagok és az adminisztrátorok használhatják az aktivitásmérőt.",ephemeral:true});
+  }
   if(name==="parancsok"){
    const help=new EmbedBuilder().setColor(0xD4AF37)
     .setTitle("📖 ROB RUN HUNGARY | Aktivitás Mérő – Parancsok")
@@ -285,8 +319,8 @@ client.on("interactionCreate", async interaction => {
      {name:"⏱️ Saját aktivitás",value:"`/aktivitás` – Összesített játékidőd.\n`/napi` – Mai játékidőd.\n`/heti` – Heti játékidőd.\n`/havi` – Havi játékidőd."},
      {name:"🏆 Statisztikák",value:"`/top` – Nyilvános, összesített toplista minden korábban rögzített játékossal.\n`/aktivitas-jatekos jatekos:` – Egy játékos heti, havi és összesített ideje."},
      {name:"🟢 Panel és mérés",value:"`/duty csatorna:` – Kiválasztja a panel csatornáját; a panel 10 percenként automatikusan újra megjelenik. A panel gombjaival indítható és lezárható a mérés.\nA mérés 3 órás, 2 óra 55 percnél megerősítést kér."},
-     {name:"🔐 Adminisztrátori parancsok",value:"`/lezar-aktivitas jatekos:` – Egy játékos aktív mérésének lezárása.\n`/reset-aktivitas heti` – Heti idők nullázása.\n`/reset-aktivitas jatekos tag:` – Egy játékos idejének nullázása.\n`/reset-aktivitas teljes` – Minden aktivitási adat nullázása."},
-     {name:"ℹ️ Jogosultságok",value:"A személyes aktivitási parancsokat klántagok és adminisztrátorok használhatják. A `/top` nyilvános. A `/duty` használatát a Szerverbeállítások → Integrációk résznél lehet rangokhoz engedélyezni; a mérési gombok klántagoknak érhetők el."}
+     {name:"🔐 Adminisztrátori parancsok",value:"`/aktivitás-jogosultság beallit rang:` – Kiválasztja, melyik rang használhatja az aktivitásmérőt.\n`/aktivitás-jogosultság torol` – Visszaállítja az alapértelmezett klánrangot.\n`/lezar-aktivitas jatekos:` – Egy játékos aktív mérésének lezárása.\n`/reset-aktivitas heti` – Heti idők nullázása.\n`/reset-aktivitas jatekos tag:` – Egy játékos idejének nullázása.\n`/reset-aktivitas teljes` – Minden aktivitási adat nullázása."},
+     {name:"ℹ️ Jogosultságok",value:"A személyes aktivitási parancsokat a beállított rang tagjai és az adminisztrátorok használhatják. A `/top` továbbra is nyilvános."}
     ).setFooter({text:"Rob Run Hungary • Aktivitás Mérő"});
    return interaction.reply({embeds:[help],ephemeral:true});
   }
@@ -323,7 +357,7 @@ client.on("interactionCreate", async interaction => {
    if(!canUseActivity(interaction)) return interaction.reply(activityAccessDenied);
    const target=interaction.options.getUser("jatekos");
    const targetMember=await interaction.guild.members.fetch(target.id).catch(()=>null);
-   if(!targetMember || (!hasClanRole(targetMember)&&!admin(interaction))) return interaction.reply({content:"Csak klántag aktivitását kérheted le.",ephemeral:true});
+   if(!targetMember || (!hasActivityRole(targetMember,guildId)&&!admin(interaction))) return interaction.reply({content:"Csak az aktivitásmérő ranggal rendelkező tag aktivitását kérheted le.",ephemeral:true});
    return interaction.reply({content:`📊 <@${target.id}> heti aktivitása: **${fmt(sumFor(guildId,target.id,weekStart(),now,"week"))}**\nHavi aktivitása: **${fmt(sumFor(guildId,target.id,monthStart(),now,"all"))}**\nÖsszesen: **${fmt(sumFor(guildId,target.id,0,now,"all"))}**`,ephemeral:true});
   }
   if(name==="duty"){
