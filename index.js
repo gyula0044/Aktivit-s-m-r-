@@ -29,7 +29,6 @@ CREATE TABLE IF NOT EXISTS settings (
  guild_id TEXT PRIMARY KEY, channel_id TEXT, message_id TEXT, last_panel_post_at INTEGER,
  allowed_role_id TEXT
 );
-try { db.exec("ALTER TABLE settings ADD COLUMN allowed_role_id TEXT"); } catch (e) { if (!String(e.message).includes("duplicate column")) throw e; }
 CREATE TABLE IF NOT EXISTS imports (
  source TEXT PRIMARY KEY, imported_at INTEGER NOT NULL,
  sessions_count INTEGER NOT NULL, resets_count INTEGER NOT NULL,
@@ -37,6 +36,7 @@ CREATE TABLE IF NOT EXISTS imports (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(guild_id,user_id,started_at);
 `);
+try { db.exec("ALTER TABLE settings ADD COLUMN allowed_role_id TEXT"); } catch (e) { if (!String(e.message).includes("duplicate column")) throw e; }
 try { db.exec("ALTER TABLE sessions ADD COLUMN reminder_sent_at INTEGER"); } catch (e) { if (!String(e.message).includes("duplicate column")) throw e; }
 try { db.exec("ALTER TABLE settings ADD COLUMN last_panel_post_at INTEGER"); } catch (e) { if (!String(e.message).includes("duplicate column")) throw e; }
 const SESSION_DURATION_MS = 3 * 60 * 60 * 1000;
